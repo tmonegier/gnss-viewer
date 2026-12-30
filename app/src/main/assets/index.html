@@ -17,6 +17,13 @@ canvas{display:block;margin:auto;max-width:100%}
 pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
 #panel{display:none;position:fixed;left:0;right:0;bottom:0;max-height:65vh;overflow:auto;background:#1b232d;border-top:2px solid #4ea1ff;padding:8px 10px}
 #panel button{float:right;flex:none;color:#fff;font-size:18px}
+#map{position:relative;height:70vh;overflow:hidden;background:#2a3440;touch-action:none}
+#map img{position:absolute;width:256px;height:256px;pointer-events:none}
+#dot,#acc{position:absolute;border-radius:50%;pointer-events:none;transform:translate(-50%,-50%)}
+#dot{width:14px;height:14px;background:#1f6feb;border:2px solid #fff}
+#acc{background:#1f6feb33;border:1px solid #1f6feb}
+#attr{position:absolute;right:0;bottom:0;background:#fffc;color:#000;font-size:11px;padding:2px 5px}
+#zoom{display:flex}#zoom button{font-size:18px;color:#fff}
 #err{color:#ff7b72;padding:0 10px}
 </style>
 </head>
@@ -25,6 +32,10 @@ pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
 <div id="err"></div>
 <section id="Position"><h3>Position</h3><table id="loc"><tr><td>Waiting for a fix. Go outdoors.</td></tr></table>
 <h3>Calculated quality (from NMEA)</h3><table id="dop"></table></section>
+<section id="Map"><div id="map"><div id="tiles"></div><div id="acc"></div><div id="dot"></div>
+<span id="attr">© OpenStreetMap contributors</span></div>
+<div id="zoom"><button id="out">−</button><button id="here">Centre on me</button><button id="in">+</button></div>
+<p id="mapmsg">Waiting for a fix.</p></section>
 <section id="Sky"><canvas id="sky" width="340" height="340"></canvas><p id="count"></p>
 <p>Green: used in the fix. Grey: visible only. Centre is straight overhead, top is north.</p></section>
 <section id="Satellites"><div class="wrap"><table id="sats"></table></div></section>
@@ -42,12 +53,15 @@ const num = (v, d) => v === undefined ? '' : Number(v).toFixed(d);
 const logs = {nmea: [], nav: []}, dop = {};
 let sats = [], picked = null, catalog = null, loading = false, dots = [];
 
+let fix = null, view = null, zoom = 16;
+const tiles = new globalThis.Map();
 document.querySelectorAll('section').forEach((s, i) => {
   const b = document.createElement('button');
   b.textContent = s.id;
   b.onclick = () => {
     document.querySelectorAll('section,button').forEach(e => e.classList.remove('on'));
     s.classList.add('on'); b.classList.add('on');
+    if (s.id === 'Map') drawMap();
   };
   document.querySelector('nav').appendChild(b);
   if (!i) b.onclick();
@@ -176,11 +190,69 @@ $('sky').onclick = e => {
 };
 $('close').onclick = () => { picked = null; $('panel').style.display = 'none'; };
 
+// Web Mercator: position as a fraction (0..1) of the world map.
+const project = (lat, lon) => {
+  const r = Math.max(-85, Math.min(85, lat)) * Math.PI / 180;
+  return {x: (lon + 180) / 360, y: (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2};
+};
+
+// Tiles are only requested while the Map tab is open.
+function drawMap() {
+  if (!fix || !$('Map').classList.contains('on')) return;
+  const w = $('map').clientWidth, h = $('map').clientHeight, n = 2 ** zoom, size = 256 * n;
+  const me = project(fix.lat, fix.lon), c = view || me;
+  const left = c.x * size - w / 2, top = c.y * size - h / 2, wanted = new Set();
+  for (let tx = Math.floor(left / 256); tx * 256 < left + w; tx++) {
+    for (let ty = Math.floor(top / 256); ty * 256 < top + h; ty++) {
+      if (ty < 0 || ty >= n) continue;
+      const key = `${zoom}/${tx}/${ty}`;
+      wanted.add(key);
+      let img = tiles.get(key);
+      if (!img) {
+        img = document.createElement('img');
+        img.alt = '';
+        img.onerror = () => { tiles.delete(key); img.remove(); };
+        img.src = `https://tile.openstreetmap.org/${zoom}/${((tx % n) + n) % n}/${ty}.png`;
+        tiles.set(key, img);
+        $('tiles').appendChild(img);
+      }
+      img.style.left = `${Math.round(tx * 256 - left)}px`;
+      img.style.top = `${Math.round(ty * 256 - top)}px`;
+    }
+  }
+  for (const [key, img] of tiles) if (!wanted.has(key)) { img.remove(); tiles.delete(key); }
+  const x = me.x * size - left, y = me.y * size - top;
+  const metresPerPixel = 40075016.686 * Math.cos(fix.lat * Math.PI / 180) / size;
+  const d = 2 * (fix.acc || 0) / metresPerPixel;
+  for (const id of ['dot', 'acc']) { $(id).style.left = `${x}px`; $(id).style.top = `${y}px`; }
+  $('acc').style.width = $('acc').style.height = `${d}px`;
+  $('mapmsg').textContent = `${fix.lat.toFixed(6)}, ${fix.lon.toFixed(6)}` +
+    (fix.acc === undefined ? '' : ` (± ${Math.round(fix.acc)} m)`);
+}
+
+let drag = null;
+$('map').onpointerdown = e => { drag = {x: e.clientX, y: e.clientY}; $('map').setPointerCapture(e.pointerId); };
+$('map').onpointerup = $('map').onpointercancel = () => { drag = null; };
+$('map').onpointermove = e => {
+  if (!drag || !fix) return;
+  const size = 256 * 2 ** zoom, c = view || project(fix.lat, fix.lon);
+  view = {x: c.x - (e.clientX - drag.x) / size, y: c.y - (e.clientY - drag.y) / size};
+  drag = {x: e.clientX, y: e.clientY};
+  drawMap();
+};
+$('in').onclick = () => { zoom = Math.min(19, zoom + 1); drawMap(); };
+$('out').onclick = () => { zoom = Math.max(2, zoom - 1); drawMap(); };
+$('here').onclick = () => { view = null; drawMap(); };
+
 function receive(type, data) {
   if (type === 'catalog') { loading = false; catalog = parseCatalog(data); if (picked) showPanel(); }
   else if (type === 'error') $('err').textContent = data;
   else if (type === 'device') $('device').innerHTML = pairs(data);
-  else if (type === 'location') $('loc').innerHTML = pairs(data);
+  else if (type === 'location') {
+    $('loc').innerHTML = pairs(data);
+    fix = {lat: data['Latitude (°)'], lon: data['Longitude (°)'], acc: data['Horizontal accuracy (m)']};
+    drawMap();
+  }
   else if (type === 'ttff') { dop['Time to first fix (s)'] = (data / 1000).toFixed(1); $('dop').innerHTML = pairs(dop); }
   else if (type === 'nmea') { log('nmea', data); parseNmea(data); }
   else if (type === 'nav') log('nav', data);

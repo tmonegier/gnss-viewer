@@ -7,7 +7,10 @@ import android.content.pm.PackageManager;
 import android.location.*;
 import android.os.*;
 import android.view.WindowManager;
+import android.net.Uri;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import org.json.*;
@@ -38,6 +41,10 @@ public class MainActivity extends Activity {
         web.getSettings().setJavaScriptEnabled(true);
         web.addJavascriptInterface(this, "Android"); // only the bundled page is ever loaded
         web.setWebViewClient(new WebViewClient() {
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                Uri u = r.getUrl();
+                return "tile.openstreetmap.org".equals(u.getHost()) ? tile(u.getPath()) : null;
+            }
             @Override public void onPageFinished(WebView v, String url) {
                 pageReady = true;
                 sendDevice();
@@ -103,6 +110,44 @@ public class MainActivity extends Activity {
             if (file.exists()) return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
             throw e;
         }
+    }
+
+    /**
+     * Map tiles are fetched here to follow the OpenStreetMap tile policy for apps:
+     * own User-Agent, no Referer, and tiles kept for 7 days.
+     */
+    private WebResourceResponse tile(String path) {
+        File file = null;
+        if (path != null && path.matches("/\\d+/\\d+/\\d+\\.png")) {
+            file = new File(getCacheDir(), "tile" + path.replace('/', '_'));
+            if (!file.exists() || System.currentTimeMillis() - file.lastModified() > 7 * 86_400_000L) {
+                try {
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL("https://tile.openstreetmap.org" + path).openConnection();
+                    c.setConnectTimeout(10000);
+                    c.setReadTimeout(10000);
+                    c.setRequestProperty("User-Agent",
+                            "GnssViewer/1.0 (+https://github.com/tmonegier/gnss-viewer)");
+                    try (InputStream in = c.getInputStream()) {
+                        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                        byte[] buffer = new byte[8192];
+                        for (int n; (n = in.read(buffer)) > 0; ) bytes.write(buffer, 0, n);
+                        Files.write(file.toPath(), bytes.toByteArray());
+                    } finally {
+                        c.disconnect();
+                    }
+                } catch (IOException ignored) {
+                    // Offline: an older copy is used if there is one.
+                }
+            }
+        }
+        try {
+            if (file != null && file.exists()) {
+                return new WebResourceResponse("image/png", null, new FileInputStream(file));
+            }
+        } catch (IOException ignored) { }
+        return new WebResourceResponse("text/plain", "utf-8", 404, "Not found",
+                new java.util.HashMap<>(), new ByteArrayInputStream(new byte[0]));
     }
 
     private boolean granted() {

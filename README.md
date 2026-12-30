@@ -17,4 +17,6 @@ Turn on location, allow **precise** location, and go outdoors. A first fix can t
 - Raw measurements and navigation messages depend on the phone.
 - Tap a satellite (sky plot or table) for public data: identity from the
   [IGS satellite metadata](https://igs.org/mgex/metadata/), orbit from [CelesTrak](https://celestrak.org/).
-- The internet is used only to download those two files, at most once a day. Your position is not sent.
+- The **Map** tab shows your position on [OpenStreetMap](https://www.openstreetmap.org/copyright).
+- Those two files are downloaded at most once a day. Opening the map requests tiles around the area
+  shown from OpenStreetMap's servers, which therefore learn your approximate position.
