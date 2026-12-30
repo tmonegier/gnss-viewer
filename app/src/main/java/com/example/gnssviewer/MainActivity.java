@@ -7,9 +7,15 @@ import android.content.pm.PackageManager;
 import android.location.*;
 import android.os.*;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import org.json.*;
+import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 /** Collects everything the Android GNSS APIs report and pushes it to assets/index.html. */
 public class MainActivity extends Activity {
@@ -30,6 +36,7 @@ public class MainActivity extends Activity {
         lm = (LocationManager) getSystemService(LOCATION_SERVICE);
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
+        web.addJavascriptInterface(this, "Android"); // only the bundled page is ever loaded
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView v, String url) {
                 pageReady = true;
@@ -41,6 +48,60 @@ public class MainActivity extends Activity {
         if (!granted()) {
             requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
+        }
+    }
+
+    /** Called by the page when a satellite is first tapped. Sends nothing about the user. */
+    @JavascriptInterface
+    public void loadCatalog() {
+        new Thread(() -> {
+            JSONObject o = new JSONObject();
+            try {
+                put(o, "igs", cached("igs.snx",
+                        "https://files.igs.org/pub/station/general/igs_satellite_metadata.snx",
+                        "+SATELLITE/PRN"));
+            } catch (IOException e) {
+                put(o, "error", "Satellite list: " + e.getMessage());
+            }
+            try {
+                put(o, "orbits", cached("orbits.json",
+                        "https://celestrak.org/NORAD/elements/gp.php?GROUP=gnss&FORMAT=json",
+                        "NORAD_CAT_ID"));
+            } catch (IOException e) {
+                put(o, "error", "Orbit data: " + e.getMessage());
+            }
+            runOnUiThread(() -> send("catalog", o));
+        }).start();
+    }
+
+    /** Downloads at most once a day; falls back to the old copy when offline. */
+    private synchronized String cached(String name, String url, String marker) throws IOException {
+        File file = new File(getFilesDir(), name);
+        if (file.exists() && System.currentTimeMillis() - file.lastModified() < 86_400_000L) {
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        }
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "GnssViewer/1.0");
+            try {
+                if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] buffer = new byte[8192];
+                    for (int n; (n = in.read(buffer)) > 0; ) bytes.write(buffer, 0, n);
+                }
+                String text = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+                if (!text.contains(marker)) throw new IOException("unexpected content");
+                Files.write(file.toPath(), bytes.toByteArray());
+                return text;
+            } finally {
+                c.disconnect();
+            }
+        } catch (IOException e) {
+            if (file.exists()) return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+            throw e;
         }
     }
 

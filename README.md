@@ -15,4 +15,6 @@ Turn on location, allow **precise** location, and go outdoors. A first fix can t
 - The position is computed by the phone's GNSS chip. The app displays it; it does not recompute it.
 - Pseudoranges are computed by the app from raw measurements and are not corrected.
 - Raw measurements and navigation messages depend on the phone.
-- The app has no internet permission, so nothing leaves the phone.
+- Tap a satellite (sky plot or table) for public data: identity from the
+  [IGS satellite metadata](https://igs.org/mgex/metadata/), orbit from [CelesTrak](https://celestrak.org/).
+- The internet is used only to download those two files, at most once a day. Your position is not sent.

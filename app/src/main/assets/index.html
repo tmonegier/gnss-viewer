@@ -15,6 +15,8 @@ td:first-child,th:first-child{text-align:left}
 tr.used{background:#16351f}
 canvas{display:block;margin:auto;max-width:100%}
 pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
+#panel{display:none;position:fixed;left:0;right:0;bottom:0;max-height:65vh;overflow:auto;background:#1b232d;border-top:2px solid #4ea1ff;padding:8px 10px}
+#panel button{float:right;flex:none;color:#fff;font-size:18px}
 #err{color:#ff7b72;padding:0 10px}
 </style>
 </head>
@@ -31,12 +33,14 @@ pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
 <section id="NMEA"><pre id="nmea"></pre></section>
 <section id="Nav"><p>Navigation messages (many phones send none).</p><pre id="nav"></pre></section>
 <section id="Device"><table id="device"></table></section>
+<div id="panel"><button id="close">✕</button><h3 id="title"></h3><table id="info"></table></div>
 <script>
 const SYS = ['Unknown','GPS','SBAS','GLONASS','QZSS','BeiDou','Galileo','NavIC'];
 const $ = id => document.getElementById(id);
 const esc = v => String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const num = (v, d) => v === undefined ? '' : Number(v).toFixed(d);
 const logs = {nmea: [], nav: []}, dop = {};
+let sats = [], picked = null, catalog = null, loading = false, dots = [];
 
 document.querySelectorAll('section').forEach((s, i) => {
   const b = document.createElement('button');
@@ -83,17 +87,87 @@ function drawSky(list) {
   for (const r of [R, R * 2 / 3, R / 3]) { g.beginPath(); g.arc(c, c, r, 0, 7); g.stroke(); }
   g.beginPath(); g.moveTo(c - R, c); g.lineTo(c + R, c); g.moveTo(c, c - R); g.lineTo(c, c + R); g.stroke();
   g.fillText('N', c, 14); g.fillText('S', c, 335); g.fillText('E', 331, c + 4); g.fillText('W', 9, c + 4);
+  dots = [];
   for (const s of list) {
     const r = R * (90 - Math.max(0, s.el)) / 90, a = s.az * Math.PI / 180;
     const x = c + r * Math.sin(a), y = c - r * Math.cos(a);
+    dots.push({x, y, s});
     g.fillStyle = s.used ? '#3fb950' : '#6e7681';
     g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
     g.fillStyle = '#e6edf3'; g.fillText(SYS[s.sys].slice(0, 2) + s.id, x, y - 9);
   }
 }
 
+// RINEX identifier (G05, E11...) from the Android constellation and satellite number.
+function prn(sys, id) {
+  const map = {1: ['G', id], 2: ['S', id - 100], 3: ['R', id], 4: ['J', id - 192], 5: ['C', id], 6: ['E', id], 7: ['I', id]}[sys];
+  if (!map || map[1] < 1 || map[1] > 99 || (sys === 3 && id > 27)) return null;
+  return map[0] + String(map[1]).padStart(2, '0');
+}
+
+function parseCatalog(data) {
+  const byPrn = {}, ids = {}, orbits = {};
+  const now = new Date(), day = Math.ceil((now - Date.UTC(now.getUTCFullYear(), 0, 1)) / 864e5);
+  const today = `${now.getUTCFullYear()}:${String(day).padStart(3, '0')}`;
+  let block = '';
+  for (const line of (data.igs || '').split('\n')) {
+    if (line[0] === '+') block = line.slice(1).trim();
+    else if (line[0] === '-') block = '';
+    else if (line[0] === ' ') {
+      const f = line.trim().split(/\s+/);
+      if (block === 'SATELLITE/IDENTIFIER') ids[f[0]] = {cospar: f[1], norad: Number(f[2]), block: f[3], name: f.slice(4).join(' ')};
+      if (block === 'SATELLITE/PRN' && f[1].slice(0, 8) <= today && (f[2].startsWith('0000') || f[2].slice(0, 8) >= today)) byPrn[f[3]] = f[0];
+    }
+  }
+  try { for (const o of JSON.parse(data.orbits)) orbits[o.NORAD_CAT_ID] = o; } catch (e) { }
+  return {byPrn, ids, orbits, error: data.error};
+}
+
+function details(s) {
+  const code = prn(s.sys, s.id), out = {
+    'Signal (C/N0 dB-Hz)': num(s.cn0, 1), 'Elevation (°)': num(s.el, 0), 'Azimuth (°)': num(s.az, 0),
+    'Used in fix': s.used ? 'yes' : 'no'};
+  if (!catalog) { out['Public data'] = 'Loading…'; return out; }
+  if (catalog.error) out['Download problem'] = catalog.error;
+  const svn = catalog.byPrn[code], id = catalog.ids[svn];
+  if (!id) { out['Public data'] = 'No match for this satellite'; return out; }
+  Object.assign(out, {'PRN': code, 'Space vehicle number': svn, 'Model': id.block, 'Name / notes': id.name,
+    'NORAD catalogue number': id.norad, 'COSPAR ID (launch)': id.cospar});
+  const o = catalog.orbits[id.norad];
+  if (!o) { out['Orbit'] = 'Not available'; return out; }
+  const n = o.MEAN_MOTION * 2 * Math.PI / 86400, a = Math.cbrt(398600.4418 / (n * n)), e = Number(o.ECCENTRICITY);
+  Object.assign(out, {'Catalogue name': o.OBJECT_NAME, 'Perigee altitude (km)': (a * (1 - e) - 6378.137).toFixed(0),
+    'Apogee altitude (km)': (a * (1 + e) - 6378.137).toFixed(0), 'Inclination (°)': o.INCLINATION,
+    'Period (hours)': (24 / o.MEAN_MOTION).toFixed(2), 'Orbit data date (UTC)': o.EPOCH});
+  return out;
+}
+
+function showPanel() {
+  const s = sats.find(x => `${x.sys}-${x.id}` === picked);
+  $('panel').style.display = 'block';
+  if (!s) return;
+  $('title').textContent = `${SYS[s.sys]} ${s.id}`;
+  $('info').innerHTML = pairs(details(s));
+}
+
+function pick(key) {
+  picked = key;
+  if (!loading && (!catalog || catalog.error) && window.Android) { loading = true; catalog = null; Android.loadCatalog(); }
+  showPanel();
+}
+
+$('sats').onclick = e => { const r = e.target.closest('tr[data-key]'); if (r) pick(r.dataset.key); };
+$('sky').onclick = e => {
+  const box = $('sky').getBoundingClientRect(), k = 340 / box.width;
+  const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
+  const near = dots.map(d => ({s: d.s, r: Math.hypot(d.x - x, d.y - y)})).sort((a, b) => a.r - b.r)[0];
+  if (near && near.r < 24) pick(`${near.s.sys}-${near.s.id}`);
+};
+$('close').onclick = () => { picked = null; $('panel').style.display = 'none'; };
+
 function receive(type, data) {
-  if (type === 'error') $('err').textContent = data;
+  if (type === 'catalog') { loading = false; catalog = parseCatalog(data); if (picked) showPanel(); }
+  else if (type === 'error') $('err').textContent = data;
   else if (type === 'device') $('device').innerHTML = pairs(data);
   else if (type === 'location') $('loc').innerHTML = pairs(data);
   else if (type === 'ttff') { dop['Time to first fix (s)'] = (data / 1000).toFixed(1); $('dop').innerHTML = pairs(dop); }
@@ -105,7 +179,10 @@ function receive(type, data) {
     $('count').textContent = `${data.filter(s => s.used).length} used / ${data.length} reported`;
     $('sats').innerHTML = table(['Satellite', 'C/N0 dB-Hz', 'Elev °', 'Azim °', 'Freq MHz', 'Baseband C/N0', 'Ephem.', 'Alman.'],
       data.map(s => row([`${SYS[s.sys]} ${s.id}`, num(s.cn0, 1), num(s.el, 0), num(s.az, 0), num(s.mhz, 2),
-        num(s.bb, 1), s.eph ? 'yes' : 'no', s.alm ? 'yes' : 'no'], s.used ? 'used' : '')));
+        num(s.bb, 1), s.eph ? 'yes' : 'no', s.alm ? 'yes' : 'no'], s.used ? 'used' : '')
+        .replace('<tr ', `<tr data-key="${s.sys}-${s.id}" `)));
+    sats = data;
+    if (picked) showPanel();
   } else if (type === 'raw') {
     $('clock').innerHTML = pairs(data.clock);
     $('raw').innerHTML = table(['Satellite', 'Pseudorange km', 'Range rate m/s', '± m/s', 'C/N0', 'Freq MHz', 'Code',
