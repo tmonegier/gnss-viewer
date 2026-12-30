@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;background:#0f141a;color:#e6edf3;font:14px sans-serif}
+nav{position:sticky;top:0;display:flex;flex-wrap:wrap;background:#1b232d}
+button{flex:1;padding:12px 6px;background:none;border:0;color:#9aa7b4}
+button.on{color:#fff;border-bottom:3px solid #4ea1ff}
+section{display:none;padding:10px}section.on{display:block}
+.wrap{overflow-x:auto}table{border-collapse:collapse;white-space:nowrap;width:100%}
+td,th{padding:4px 8px;border-bottom:1px solid #2a3440;text-align:right}
+td:first-child,th:first-child{text-align:left}
+tr.used{background:#16351f}
+canvas{display:block;margin:auto;max-width:100%}
+pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
+#err{color:#ff7b72;padding:0 10px}
+</style>
+</head>
+<body>
+<nav></nav>
+<div id="err"></div>
+<section id="Position"><h3>Position</h3><table id="loc"><tr><td>Waiting for a fix. Go outdoors.</td></tr></table>
+<h3>Calculated quality (from NMEA)</h3><table id="dop"></table></section>
+<section id="Sky"><canvas id="sky" width="340" height="340"></canvas><p id="count"></p>
+<p>Green: used in the fix. Grey: visible only. Centre is straight overhead, top is north.</p></section>
+<section id="Satellites"><div class="wrap"><table id="sats"></table></div></section>
+<section id="Raw"><table id="clock"></table><div class="wrap"><table id="raw"></table></div>
+<p>Empty pseudorange: satellite time not decoded yet. Empty tab: the phone gives no raw data.</p></section>
+<section id="NMEA"><pre id="nmea"></pre></section>
+<section id="Nav"><p>Navigation messages (many phones send none).</p><pre id="nav"></pre></section>
+<section id="Device"><table id="device"></table></section>
+<script>
+const SYS = ['Unknown','GPS','SBAS','GLONASS','QZSS','BeiDou','Galileo','NavIC'];
+const $ = id => document.getElementById(id);
+const esc = v => String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const num = (v, d) => v === undefined ? '' : Number(v).toFixed(d);
+const logs = {nmea: [], nav: []}, dop = {};
+
+document.querySelectorAll('section').forEach((s, i) => {
+  const b = document.createElement('button');
+  b.textContent = s.id;
+  b.onclick = () => {
+    document.querySelectorAll('section,button').forEach(e => e.classList.remove('on'));
+    s.classList.add('on'); b.classList.add('on');
+  };
+  document.querySelector('nav').appendChild(b);
+  if (!i) b.onclick();
+});
+
+const pairs = o => Object.entries(o).map(([k, v]) =>
+  `<tr><td>${esc(k)}</td><td style="white-space:normal">${esc(v)}</td></tr>`).join('');
+const table = (head, rows) => '<tr>' + head.map(h => `<th>${h}</th>`).join('') + '</tr>' + rows.join('');
+const row = (cells, cls) => `<tr class="${cls || ''}">` + cells.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>';
+
+function log(name, line) {
+  logs[name].unshift(line);
+  logs[name].length = Math.min(logs[name].length, 100);
+  $(name).textContent = logs[name].join('\n');
+}
+
+function parseNmea(line) {
+  const f = line.split('*')[0].split(',');
+  const type = f[0].slice(-3);
+  if (type === 'GSA') {
+    dop['Fix type'] = {1: 'none', 2: '2D', 3: '3D'}[f[2]] || '';
+    if (f[15]) dop['PDOP'] = f[15];
+    if (f[16]) dop['HDOP'] = f[16];
+    if (f[17]) dop['VDOP'] = f[17];
+  } else if (type === 'GGA') {
+    dop['Fix quality (GGA)'] = f[6];
+    dop['Satellites in solution'] = f[7];
+    if (f[11]) dop['Geoid separation (m)'] = f[11];
+  } else return;
+  $('dop').innerHTML = pairs(dop);
+}
+
+function drawSky(list) {
+  const g = $('sky').getContext('2d'), c = 170, R = 150;
+  g.clearRect(0, 0, 340, 340);
+  g.strokeStyle = '#3a4757'; g.fillStyle = '#9aa7b4'; g.font = '12px sans-serif'; g.textAlign = 'center';
+  for (const r of [R, R * 2 / 3, R / 3]) { g.beginPath(); g.arc(c, c, r, 0, 7); g.stroke(); }
+  g.beginPath(); g.moveTo(c - R, c); g.lineTo(c + R, c); g.moveTo(c, c - R); g.lineTo(c, c + R); g.stroke();
+  g.fillText('N', c, 14); g.fillText('S', c, 335); g.fillText('E', 331, c + 4); g.fillText('W', 9, c + 4);
+  for (const s of list) {
+    const r = R * (90 - Math.max(0, s.el)) / 90, a = s.az * Math.PI / 180;
+    const x = c + r * Math.sin(a), y = c - r * Math.cos(a);
+    g.fillStyle = s.used ? '#3fb950' : '#6e7681';
+    g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
+    g.fillStyle = '#e6edf3'; g.fillText(SYS[s.sys].slice(0, 2) + s.id, x, y - 9);
+  }
+}
+
+function receive(type, data) {
+  if (type === 'error') $('err').textContent = data;
+  else if (type === 'device') $('device').innerHTML = pairs(data);
+  else if (type === 'location') $('loc').innerHTML = pairs(data);
+  else if (type === 'ttff') { dop['Time to first fix (s)'] = (data / 1000).toFixed(1); $('dop').innerHTML = pairs(dop); }
+  else if (type === 'nmea') { log('nmea', data); parseNmea(data); }
+  else if (type === 'nav') log('nav', data);
+  else if (type === 'status') {
+    data.sort((a, b) => b.used - a.used || b.cn0 - a.cn0);
+    drawSky(data);
+    $('count').textContent = `${data.filter(s => s.used).length} used / ${data.length} reported`;
+    $('sats').innerHTML = table(['Satellite', 'C/N0 dB-Hz', 'Elev °', 'Azim °', 'Freq MHz', 'Baseband C/N0', 'Ephem.', 'Alman.'],
+      data.map(s => row([`${SYS[s.sys]} ${s.id}`, num(s.cn0, 1), num(s.el, 0), num(s.az, 0), num(s.mhz, 2),
+        num(s.bb, 1), s.eph ? 'yes' : 'no', s.alm ? 'yes' : 'no'], s.used ? 'used' : '')));
+  } else if (type === 'raw') {
+    $('clock').innerHTML = pairs(data.clock);
+    $('raw').innerHTML = table(['Satellite', 'Pseudorange km', 'Range rate m/s', '± m/s', 'C/N0', 'Freq MHz', 'Code',
+      'Carrier range m', 'Carrier state', 'SV time ns', '± ns', 'State', 'SNR dB', 'AGC dB', 'Multipath'],
+      data.list.map(m => row([`${SYS[m.sys]} ${m.id}`, m.range === undefined ? '' : num(m.range / 1000, 3),
+        num(m.rangeRate, 2), num(m.rangeRateUnc, 2), num(m.cn0, 1), num(m.mhz, 2), m.code || '',
+        num(m.adr, 2), m.adrState, m.svTimeNs, m.svTimeUncNs, '0x' + m.state.toString(16),
+        num(m.snr, 1), num(m.agc, 1), ['unknown', 'detected', 'none'][m.multipath]])));
+  }
+}
+</script>
+</body>
+</html>
